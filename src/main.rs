@@ -1,0 +1,560 @@
+use bitcoin::{
+    Amount, Network, OutPoint, Transaction, Txid, consensus::deserialize, taproot::Signature,
+};
+use clap::{Parser, Subcommand};
+use clementine_cli::{
+    BitcoinAddress, backup_wallet,
+    config::BridgeCliConfig,
+    deposit, get_deposit_params, handle_cli_command, parse_citrea_address,
+    print_all_wallets_with_addresses, show_mnemonic,
+    structs::TaprootAddressWithPrefix,
+    wallet::{
+        self, Purpose, create_encrypted_wallet_with_address, delete_wallet,
+        import_wallet_from_file, import_wallet_from_mnemonic, parse_address,
+        verify_wallet_integrity,
+    },
+    withdrawal,
+};
+use colored::Colorize;
+use std::path::PathBuf;
+use std::str::FromStr;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
+
+/// Initializes tracing to `Debug` level if verbose flag is given. If not,
+/// defaults to `RUST_LOG` env variable.
+pub(crate) fn initialize_logger(is_verbose: bool) {
+    let level = if is_verbose {
+        Some(LevelFilter::DEBUG)
+    } else {
+        None
+    };
+
+    let filter = match level {
+        Some(lvl) => EnvFilter::builder()
+            .with_default_directive(lvl.into())
+            .from_env_lossy(),
+        None => EnvFilter::from_default_env(),
+    };
+
+    let standard_layer = fmt::layer()
+        .with_test_writer()
+        .with_file(true)
+        .with_line_number(true)
+        .with_target(true);
+
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::registry()
+            .with(standard_layer)
+            .with(filter),
+    );
+}
+
+#[derive(Parser)]
+#[command(name = "clementine")]
+#[command(about = "Clementine CLI - wallet-agnostic Citrea bridge CLI", long_about = None, version)]
+struct Cli {
+    /// Path to config file. If not given, ~/.clementine/bridge_cli_config.toml or $PWD/bridge_cli_config.toml files will be used in that order.
+    #[arg(long)]
+    config_file: Option<PathBuf>,
+
+    /// Bitcoin network.
+    #[arg(long)]
+    network: Network,
+
+    /// Turns verbose logging on
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    verbose: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Wallet related operations.
+    Wallet {
+        #[command(subcommand)]
+        command: WalletCommands,
+    },
+    /// Deposit related operations.
+    Deposit {
+        #[command(subcommand)]
+        command: DepositCommands,
+    },
+    /// Withdrawal related operations.
+    Withdrawal {
+        #[command(subcommand)]
+        command: WithdrawalCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum WalletCommands {
+    /// Create a new wallet with mnemonic display.
+    Create {
+        /// Label for the wallet file
+        label: String,
+        purpose: Purpose,
+    },
+    /// Backup wallet to specified destination.
+    Backup {
+        /// Destination path for wallet backup
+        destination: String,
+        /// Address of the wallet to backup
+        address: String,
+    },
+    /// Delete a wallet by address.
+    Delete {
+        /// Address of the wallet to delete
+        address: String,
+    },
+    /// Show mnemonic with interactive terminal.
+    ShowMnemonic {
+        /// Wallet address to show mnemonic for
+        address: String,
+    },
+    ShowPrivateKey {
+        /// Wallet address to show private key for.
+        address: String,
+    },
+    /// Import wallet using secure mnemonic input.
+    ImportMnemonic {
+        /// Label for the imported wallet
+        label: String,
+        /// Purpose for the imported wallet
+        purpose: Purpose,
+    },
+    ImportPrivateKey {
+        /// Label for the imported wallet
+        label: String,
+        /// Purpose for the imported wallet
+        purpose: Purpose,
+    },
+    ImportFile {
+        /// Filename to import wallet from
+        filename: String,
+        /// Label for the imported wallet
+        label: Option<String>,
+    },
+    /// Verify integrity of wallet registry and files.
+    VerifyIntegrity,
+    /// List all wallets with their addresses.
+    List,
+}
+
+#[derive(Subcommand)]
+enum DepositCommands {
+    GetDepositAddress {
+        citrea_address: String,
+        recovery_taproot_address: String,
+    },
+    SignRecoveryTx {
+        recovery_taproot_address: String,
+        evm_address: String,
+        deposit_txid: String,
+        deposit_vout: u32,
+        claim_address: String,
+        #[arg(long)]
+        fee_rate: Option<u64>,
+        /// Amount in BTC (e.g., 0.1 for 0.1 BTC)
+        #[arg(long)]
+        amount: Option<f64>,
+    },
+    VerifyRecoveryTx {
+        recovery_tx: String,
+        evm_address: String,
+        recovery_taproot_address: String,
+        /// Amount in BTC (e.g., 0.1 for 0.1 BTC)
+        #[arg(long)]
+        amount: Option<f64>,
+    },
+    DepositStatus {
+        deposit_address: String,
+    },
+    GetDepositParams {
+        move_to_vault_txid: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WithdrawalCommands {
+    GenerateWithdrawalSignature {
+        signer_address: String,
+        withdrawal_address: String,
+        withdrawal_utxo: String,
+        amount: f64,
+    },
+    SafeWithdraw {
+        signer_address: String,
+        withdrawal_address: String,
+        withdrawal_utxo: String,
+        amount: f64,
+        signature: String,
+    },
+    SendSafeWithdrawal {
+        signer_address: String,
+        withdrawal_address: String,
+        withdrawal_utxo: String,
+        amount: f64,
+        signature: String,
+    },
+    Status {
+        withdrawal_index: u32,
+    },
+    GenerateOperatorWithdrawalSignatures {
+        signer_address: String,
+        withdrawal_address: String,
+        withdrawal_utxo_txid: String,
+        withdrawal_utxo_vout: u32,
+        withdrawal_amount: u64,
+    },
+    SendWithdrawalSignaturesToOperators {
+        signer_address: String,
+        withdrawal_address: String,
+        withdrawal_utxo_txid: String,
+        withdrawal_utxo_vout: u32,
+        withdrawal_index: u32,
+        signature: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    color_eyre::install().expect("Failed to install color-eyre");
+
+    let cli = Cli::parse();
+
+    initialize_logger(cli.verbose);
+
+    let config = BridgeCliConfig::try_parse_config(cli.config_file, cli.network).unwrap();
+
+    match cli.command {
+        Commands::Wallet { command } => match command {
+            WalletCommands::Create { label, purpose } => {
+                handle_cli_command!(
+                    create_encrypted_wallet_with_address(config.network, label, purpose),
+                    address => {
+                        println!(
+                            "Wallet created with address: {}",
+                            address.address_with_prefix()
+                        );
+                    }
+                );
+            }
+            WalletCommands::Backup {
+                destination,
+                address,
+            } => {
+                handle_cli_command!(
+                    backup_wallet(&address, &destination),
+                    (addr, dest) => {
+                        println!(
+                            "Backup completed for address {} to destination {}",
+                            addr.address_with_prefix(),
+                            dest.display()
+                        );
+                    }
+                );
+            }
+            WalletCommands::ShowMnemonic { address } => {
+                let address =
+                    TaprootAddressWithPrefix::from_string_with_prefix_unchecked(&address)?;
+                handle_cli_command!(show_mnemonic(&address), "Mnemonic display completed");
+            }
+            WalletCommands::ImportMnemonic { label, purpose } => {
+                handle_cli_command!(
+                    import_wallet_from_mnemonic(config.network, &label, purpose),
+                    address => {
+                        println!(
+                            "Import completed for address: {}",
+                            address.address_with_prefix()
+                        );
+                    }
+                );
+            }
+            WalletCommands::ImportFile { filename, label } => {
+                handle_cli_command!(
+                    import_wallet_from_file(&filename, label.as_deref()),
+                    address => {
+                        println!(
+                            "Import from file completed for address: {}",
+                            address.address_with_prefix()
+                        );
+                    }
+                );
+            }
+            WalletCommands::ImportPrivateKey { label, purpose } => {
+                handle_cli_command!(
+                    wallet::import_wallet_from_private_key(config.network, &label, purpose),
+                    address => {
+                        println!(
+                            "Import from private key completed for address: {}",
+                            address.address_with_prefix()
+                        );
+                        println!(
+                            "{} Note: This wallet was imported from a private key, so no mnemonic phrase is available.",
+                            "INFO".yellow()
+                        );
+                    }
+                );
+            }
+            WalletCommands::Delete { address } => {
+                let address =
+                    TaprootAddressWithPrefix::from_string_with_prefix_unchecked(&address)?;
+                handle_cli_command!(delete_wallet(&address), "Wallet deleted");
+            }
+            WalletCommands::VerifyIntegrity => {
+                handle_cli_command!(
+                    verify_wallet_integrity(),
+                    "Wallet integrity verification completed"
+                );
+            }
+            WalletCommands::List => {
+                handle_cli_command!(print_all_wallets_with_addresses());
+            }
+            WalletCommands::ShowPrivateKey { address } => {
+                let address =
+                    TaprootAddressWithPrefix::from_string_with_prefix_unchecked(&address)?;
+                handle_cli_command!(
+                    wallet::show_private_key(&address),
+                    "Private key display completed"
+                );
+            }
+        },
+        Commands::Deposit { command } => match command {
+            DepositCommands::GetDepositAddress {
+                citrea_address,
+                recovery_taproot_address,
+            } => {
+                let citrea_address = parse_citrea_address(&citrea_address)?;
+                let recovery_taproot_address = TaprootAddressWithPrefix::from_string_with_prefix(
+                    &recovery_taproot_address,
+                    config.network,
+                )?;
+                handle_cli_command!(async
+                    deposit::get_deposit_address(&citrea_address, &recovery_taproot_address, &config),
+                    deposit_address => {
+                        println!("Deposit address: {}", deposit_address);
+                    }
+                );
+            }
+            DepositCommands::SignRecoveryTx {
+                recovery_taproot_address,
+                evm_address,
+                deposit_txid,
+                deposit_vout,
+                claim_address,
+                fee_rate,
+                amount,
+            } => {
+                let citrea_address = parse_citrea_address(&evm_address)?;
+                let recovery_taproot_address = TaprootAddressWithPrefix::from_string_with_prefix(
+                    &recovery_taproot_address,
+                    config.network,
+                )?;
+                let txid = Txid::from_str(&deposit_txid)?;
+                let outpoint = OutPoint {
+                    txid,
+                    vout: deposit_vout,
+                };
+                let claim_address =
+                    BitcoinAddress::from_str(&claim_address)?.require_network(config.network)?;
+
+                fn serialize_and_encode(tx: bitcoin::Transaction) -> String {
+                    hex::encode(bitcoin::consensus::serialize(&tx))
+                }
+
+                handle_cli_command!(
+                    deposit::sign_recovery_tx(
+                        &citrea_address,
+                        &recovery_taproot_address,
+                        &outpoint,
+                        &claim_address,
+                        fee_rate,
+                        amount,
+                        &config,
+                    ),
+                    tx => {
+                        println!("Recovery transaction hex: {}", serialize_and_encode(tx));
+                    }
+                );
+            }
+            DepositCommands::VerifyRecoveryTx {
+                recovery_tx,
+                evm_address,
+                recovery_taproot_address,
+                amount,
+            } => {
+                let recovery_tx: Transaction = deserialize(&hex::decode(recovery_tx)?)?;
+                let citrea_address = parse_citrea_address(&evm_address)?;
+                let recovery_taproot_address = TaprootAddressWithPrefix::from_string_with_prefix(
+                    &recovery_taproot_address,
+                    config.network,
+                )?;
+                handle_cli_command!(
+                    deposit::verify_recovery_tx(
+                        &recovery_tx,
+                        &citrea_address,
+                        &recovery_taproot_address,
+                        amount,
+                        &config,
+                    ),
+                    (txid, address, amount) => {
+                        println!("Recovery transaction verification completed!");
+                        println!("Txid: {}", txid);
+                        println!("Address: {}", address);
+                        println!("Amount: {}", amount);
+                    }
+                );
+            }
+            DepositCommands::DepositStatus { deposit_address } => {
+                unimplemented!("deposit.deposit_status: {}", deposit_address);
+            }
+            DepositCommands::GetDepositParams { move_to_vault_txid } => {
+                let move_to_vault_txid = Txid::from_str(&move_to_vault_txid)?;
+                handle_cli_command!(async
+                    get_deposit_params(&move_to_vault_txid, &config),
+                    params => {
+                        println!("Deposit parameters hex: {}", hex::encode(params));
+                    }
+                );
+            }
+        },
+        Commands::Withdrawal { command } => match command {
+            WithdrawalCommands::GenerateWithdrawalSignature {
+                signer_address,
+                withdrawal_address,
+                withdrawal_utxo,
+                amount,
+            } => {
+                let signer_address = TaprootAddressWithPrefix::from_string_with_prefix(
+                    &signer_address,
+                    config.network,
+                )?;
+                let claim_address = parse_address(&withdrawal_address, config.network)?;
+                let withdrawal_outpoint = OutPoint::from_str(&withdrawal_utxo)?;
+                let amount = Amount::from_btc(amount)?;
+                fn serialize_and_encode(signature: Signature) -> String {
+                    hex::encode(signature.serialize())
+                }
+
+                handle_cli_command!(
+                    withdrawal::generate_withdrawal_signature(
+                        &signer_address,
+                        &claim_address,
+                        &withdrawal_outpoint,
+                        &amount,
+                        config.network,
+                    ),
+                    signature => {
+                        println!(
+                            "Withdrawal signature hex: {}",
+                            serialize_and_encode(signature)
+                        );
+                    }
+                );
+            }
+            WithdrawalCommands::SafeWithdraw {
+                signer_address,
+                withdrawal_address,
+                withdrawal_utxo,
+                amount,
+                signature,
+            } => {
+                let signer_address = TaprootAddressWithPrefix::from_string_with_prefix(
+                    &signer_address,
+                    config.network,
+                )?;
+                let withdrawal_address = parse_address(&withdrawal_address, config.network)?;
+                let withdrawal_outpoint = OutPoint::from_str(&withdrawal_utxo)?;
+                let withdrawal_amount = Amount::from_btc(amount)?;
+                let sig = bitcoin::taproot::Signature::from_slice(&hex::decode(signature)?)?;
+                handle_cli_command!(async
+                    withdrawal::safe_withdraw(
+                        &signer_address,
+                        &withdrawal_address,
+                        &withdrawal_outpoint,
+                        &withdrawal_amount,
+                        &sig,
+                        &config,
+                    ),
+                    withdrawal_ui_url => {
+                        println!(
+                            "\n{} Opening withdrawal page {withdrawal_ui_url} in your default browser...",
+                            "INFO".green().bold()
+                        );
+                    }
+                );
+            }
+            WithdrawalCommands::SendSafeWithdrawal {
+                signer_address,
+                withdrawal_address,
+                withdrawal_utxo,
+                amount,
+                signature,
+            } => {
+                let signer_address = TaprootAddressWithPrefix::from_string_with_prefix(
+                    &signer_address,
+                    config.network,
+                )?;
+                let withdrawal_address = parse_address(&withdrawal_address, config.network)?;
+                let withdrawal_outpoint = OutPoint::from_str(&withdrawal_utxo)?;
+                let withdrawal_amount = Amount::from_btc(amount)?;
+                let sig = bitcoin::taproot::Signature::from_slice(&hex::decode(signature)?)?;
+                handle_cli_command!(async
+                    withdrawal::send_safe_withdrawal(
+                        &signer_address,
+                        &withdrawal_address,
+                        &withdrawal_outpoint,
+                        &withdrawal_amount,
+                        &sig,
+                        &config,
+                    ),
+                    result => {
+                        println!("Safe withdrawal transaction sent!");
+                        println!("Transaction Receipt: {:#?}", result);
+                    }
+                );
+            }
+            WithdrawalCommands::Status { withdrawal_index } => {
+                unimplemented!("withdrawal.status: {}", withdrawal_index);
+            }
+            WithdrawalCommands::GenerateOperatorWithdrawalSignatures {
+                withdrawal_address,
+                signer_address,
+                withdrawal_utxo_txid,
+                withdrawal_utxo_vout,
+                withdrawal_amount,
+            } => {
+                unimplemented!(
+                    "withdrawal.generate_operator_withdrawal_signatures: {} {} {} {} {}",
+                    withdrawal_address,
+                    signer_address,
+                    withdrawal_utxo_txid,
+                    withdrawal_utxo_vout,
+                    withdrawal_amount
+                );
+            }
+            WithdrawalCommands::SendWithdrawalSignaturesToOperators {
+                withdrawal_address,
+                signer_address,
+                withdrawal_utxo_txid,
+                withdrawal_utxo_vout,
+                withdrawal_index,
+                signature,
+            } => {
+                unimplemented!(
+                    "withdrawal.send_withdrawal_signatures_to_operators: {} {} {} {} {} {}",
+                    withdrawal_address,
+                    signer_address,
+                    withdrawal_utxo_txid,
+                    withdrawal_utxo_vout,
+                    withdrawal_index,
+                    signature
+                );
+            }
+        },
+    }
+    Ok(())
+}
